@@ -1,56 +1,150 @@
 import { useState } from 'react'
 import imageCompression from 'browser-image-compression'
 import { jsPDF } from 'jspdf'
+import {
+  DndContext,
+  closestCenter,
+  KeyboardSensor, 
+  TouchSensor,
+  PointerSensor,
+  useSensor,
+  useSensors,
+} from '@dnd-kit/core';
+import {
+  arrayMove,
+  SortableContext,
+  sortableKeyboardCoordinates,
+  rectSortingStrategy,
+  useSortable
+} from '@dnd-kit/sortable';
+import { CSS } from '@dnd-kit/utilities';
 import './App.css'
+
+// --- Окремий компонент для картки, яку можна перетягувати ---
+// Додано пропс onPreview для обробки кліку по картинці
+function SortableImageCard({ id, img, index, onRemove, onPreview }) {
+  const {
+    attributes,
+    listeners,
+    setNodeRef,
+    transform,
+    transition,
+    isDragging,
+  } = useSortable({ id });
+
+  const style = {
+    transform: CSS.Transform.toString(transform),
+    transition,
+    zIndex: isDragging ? 100 : 'auto',
+    opacity: isDragging ? 0.8 : 1,
+    boxShadow: isDragging ? '0 10px 20px rgba(0,0,0,0.15)' : 'none',
+  };
+
+  return (
+    <div ref={setNodeRef} style={style} className="image-card">
+      <div className="image-card-content">
+        <span className="image-info">{index + 1}</span>
+        {/* Додано onClick для відкриття картинки */}
+        <img 
+          src={img.url} 
+          alt={`Preview ${index}`} 
+          onClick={() => onPreview(img.url)}
+          className="clickable-image"
+        />
+      </div>
+      <div className="controls">
+        <button 
+          className="drag-handle" 
+          {...attributes} 
+          {...listeners} 
+          title="Перетягнути"
+        >
+          ⠿
+        </button>
+        <button onClick={() => onRemove(id)} className="delete-btn" title="Видалити">
+          ❌
+        </button>
+      </div>
+    </div>
+  );
+}
+// -----------------------------------------------------------
 
 function App() {
   const [images, setImages] = useState([])
   const [isProcessing, setIsProcessing] = useState(false)
+  
+  // Новий стан для збереження картинки, яку зараз переглядають
+  const [previewImage, setPreviewImage] = useState(null)
 
-  // Обробка завантажених файлів зі стисненням
+  const sensors = useSensors(
+    useSensor(PointerSensor, {
+      activationConstraint: {
+        distance: 5, 
+      },
+    }),
+    useSensor(TouchSensor, { 
+      activationConstraint: {
+        delay: 250,
+        tolerance: 5,
+      },
+    }),
+    useSensor(KeyboardSensor, {
+      coordinateGetter: sortableKeyboardCoordinates,
+    })
+  );
+
   const handleImageUpload = async (event) => {
     const files = Array.from(event.target.files)
     setIsProcessing(true)
 
-    const newImages = []
+    const options = {
+      maxSizeMB: 1.5,
+      maxWidthOrHeight: 1920,
+      useWebWorker: true
+    }
+
     for (let file of files) {
-      // Налаштування для стиснення (щоб браузер айфона не "впав")
-      const options = {
-        maxSizeMB: 1.5,
-        maxWidthOrHeight: 1920,
-        useWebWorker: true
-      }
       try {
         const compressedFile = await imageCompression(file, options)
         const url = URL.createObjectURL(compressedFile)
-        newImages.push({ id: Math.random().toString(), file: compressedFile, url })
+        const newImage = { id: `img-${Date.now()}-${Math.random()}`, file: compressedFile, url }
+        
+        setImages(prev => [...prev, newImage])
       } catch (error) {
         console.error("Помилка стиснення:", error)
       }
     }
-
-    setImages(prev => [...prev, ...newImages])
+    
     setIsProcessing(false)
   }
 
-  // Переміщення картинки вгору/вниз
-  const moveImage = (index, direction) => {
-    const newImages = [...images]
-    if (direction === 'up' && index > 0) {
-      [newImages[index - 1], newImages[index]] = [newImages[index], newImages[index - 1]]
-    } else if (direction === 'down' && index < newImages.length - 1) {
-      [newImages[index + 1], newImages[index]] = [newImages[index], newImages[index + 1]]
+  const handleDragEnd = (event) => {
+    const { active, over } = event;
+
+    if (active.id !== over.id) {
+      setImages((items) => {
+        const oldIndex = items.findIndex((item) => item.id === active.id);
+        const newIndex = items.findIndex((item) => item.id === over.id);
+        
+        return arrayMove(items, oldIndex, newIndex);
+      });
     }
-    setImages(newImages)
   }
 
-  // Видалення картинки
   const removeImage = (id) => {
     setImages(images.filter(img => img.id !== id))
   }
 
-  // Генерація PDF
-  const generatePDF = () => {
+  const getImageDimensions = (url) => {
+    return new Promise((resolve) => {
+      const img = new Image()
+      img.onload = () => resolve({ width: img.width, height: img.height })
+      img.src = url
+    })
+  }
+
+  const generatePDF = async () => {
     if (images.length === 0) return
     setIsProcessing(true)
 
@@ -58,25 +152,30 @@ function App() {
     const pageWidth = pdf.internal.pageSize.getWidth()
     const pageHeight = pdf.internal.pageSize.getHeight()
 
-    images.forEach((img, index) => {
-      if (index !== 0) pdf.addPage()
-      // Додаємо картинку. Вона розтягнеться на ширину сторінки
-      pdf.addImage(img.url, 'JPEG', 0, 0, pageWidth, pageHeight, '', 'FAST')
-    })
+    for (let i = 0; i < images.length; i++) {
+      if (i !== 0) pdf.addPage()
 
-    // Спроба викликати нативне меню "Поділитися" на iOS
-    const pdfBlob = pdf.output('blob')
-    const file = new File([pdfBlob], "document.pdf", { type: "application/pdf" })
+      const dim = await getImageDimensions(images[i].url)
+      const imgRatio = dim.width / dim.height
+      const pageRatio = pageWidth / pageHeight
 
-    if (navigator.canShare && navigator.canShare({ files: [file] })) {
-      navigator.share({
-        files: [file],
-        title: 'Готовий PDF',
-      }).catch(err => console.log('Скасовано', err))
-    } else {
-      // Запасний варіант для ПК
-      pdf.save("document.pdf")
+      let renderWidth, renderHeight
+      let x = 0, y = 0
+
+      if (imgRatio > pageRatio) {
+        renderWidth = pageWidth
+        renderHeight = pageWidth / imgRatio
+        y = (pageHeight - renderHeight) / 2 
+      } else {
+        renderHeight = pageHeight
+        renderWidth = pageHeight * imgRatio
+        x = (pageWidth - renderWidth) / 2 
+      }
+
+      pdf.addImage(images[i].url, 'JPEG', x, y, renderWidth, renderHeight, '', 'FAST')
     }
+
+    pdf.save("document.pdf")
     setIsProcessing(false)
   }
 
@@ -84,37 +183,72 @@ function App() {
     <div className="app-container">
       <header className="app-header">
         <h1>Створити PDF</h1>
+        <p>Швидко об'єднайте фотографії в один документ</p>
       </header>
       
       <main className="app-main">
-        <label className="upload-btn">
-          Додати фотографії
+        <label className="upload-area">
+          <span className="upload-icon">📸</span>
+          <div className="upload-btn-text">
+            Оберіть фотографії
+          </div>
           <input type="file" multiple accept="image/*" onChange={handleImageUpload} />
+          <span className="upload-hint">Підтримуються формати JPG, PNG, HEIC</span>
         </label>
 
-        {isProcessing && <p className="status-text">Обробка файлів...</p>}
+        {isProcessing && <p className="status-text">Обробка файлів... Зачекайте</p>}
 
-        <div className="image-list">
-          {images.map((img, index) => (
-            <div key={img.id} className="image-card">
-              <img src={img.url} alt={`Preview ${index}`} />
-              <div className="controls">
-                <button onClick={() => moveImage(index, 'up')} disabled={index === 0}>⬆️</button>
-                <button onClick={() => moveImage(index, 'down')} disabled={index === images.length - 1}>⬇️</button>
-                <button onClick={() => removeImage(img.id)} className="delete-btn">❌</button>
-              </div>
-            </div>
-          ))}
-        </div>
+        {images.length === 0 && !isProcessing && (
+          <div className="empty-state">
+            Тут з'являться ваші фотографії.<br/>Ви зможете змінити їх порядок перед створенням PDF.
+          </div>
+        )}
+
+        <DndContext 
+          sensors={sensors}
+          collisionDetection={closestCenter}
+          onDragEnd={handleDragEnd}
+        >
+          <div className="image-list">
+            <SortableContext 
+              items={images.map(i => i.id)}
+              strategy={rectSortingStrategy}
+            >
+              {images.map((img, index) => (
+                <SortableImageCard 
+                  key={img.id} 
+                  id={img.id} 
+                  img={img} 
+                  index={index} 
+                  onRemove={removeImage}
+                  onPreview={setPreviewImage} // Передаємо функцію для відкриття
+                />
+              ))}
+            </SortableContext>
+          </div>
+        </DndContext>
 
         {images.length > 0 && (
           <button className="generate-btn" onClick={generatePDF} disabled={isProcessing}>
-            Згенерувати PDF
+            {isProcessing ? 'Генерація...' : 'Згенерувати PDF'}
           </button>
         )}
+
+        {/* Модальне вікно, яке з'являється лише якщо previewImage не null */}
+        {previewImage && (
+          <div className="modal-overlay" onClick={() => setPreviewImage(null)}>
+            <div className="modal-content" onClick={(e) => e.stopPropagation()}>
+              <button className="modal-close" onClick={() => setPreviewImage(null)}>
+                ✖
+              </button>
+              <img src={previewImage} alt="Повний розмір" />
+            </div>
+          </div>
+        )}
+
       </main>
     </div>
   )
-} 
+}
 
 export default App
